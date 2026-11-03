@@ -47,27 +47,42 @@ The dataset contains information about loan applicants, with columns such as:
 
    * The best-performing model is saved as a `.pkl` file for future use and deployment.
 
-### Requirements
+### Results
 
-* Python 3.x
-* Pandas
-* Numpy
-* Scikit-learn
-* Joblib
+Held-out test set: 20% of the 614 applications (`random_state=42`). Hyperparameters were tuned with 5-fold `GridSearchCV`, optimizing F1.
+
+| Model | Accuracy | Precision | Recall | F1 |
+| --- | --- | --- | --- | --- |
+| Random Forest | 0.781 | 0.757 | 0.975 | 0.853 |
+| **Gradient Boosting** (selected) | **0.789** | **0.760** | **0.988** | **0.859** |
+| Logistic Regression | 0.789 | 0.760 | 0.988 | 0.859 |
+
+For reference, always predicting "approved" scores about 65% accuracy on the same test set. **Credit_History** is the most informative feature. The very high recall shows that the models lean toward approving applications. Rejected applications are the minority class, and handling that imbalance (class weights or threshold tuning) is the clearest next improvement.
+
+### Project Structure
+
+```
+├── loan.csv                    # Raw dataset (614 applications)
+├── data_preprocessing.ipynb    # Exploratory preprocessing notebook
+├── model.py                    # LoanPredictor class: preprocessing, training, evaluation, prediction
+└── requirements.txt
+```
 
 ### How to Run the Project
 
-1. Install the necessary packages:
+1. Install the dependencies:
 
    ```bash
-   pip install pandas numpy scikit-learn joblib
+   pip install -r requirements.txt
    ```
 
-2. Preprocess the data and train the model using the script `model.py`.
+2. Train all three models, select the best one by F1 and save it to `loan_model.pkl`:
 
-3. Use the trained model to make predictions by calling the `predict()` method from the `LoanPredictor` class.
+   ```bash
+   python model.py
+   ```
 
-4. Save the model to a file for future use by calling the `save_model()` method.
+3. Use the trained model to make predictions by calling the `predict()` method from the `LoanPredictor` class (see below).
 
 ### Example Usage
 
