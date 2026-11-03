@@ -1,314 +1,301 @@
 # model.py - Machine Learning Component
+"""Loan approval prediction.
 
-import pandas as pd
-import numpy as np
-import joblib
-from sklearn.model_selection import train_test_split, GridSearchCV
-from sklearn.preprocessing import LabelEncoder, StandardScaler
-from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, confusion_matrix, classification_report
+Everything that learns from the data (imputation, encoding, scaling and the
+classifier) lives in one scikit-learn Pipeline. It is fit on the training split
+only, so nothing from the test set leaks into training. The same fitted Pipeline
+is saved and reused for prediction, so inputs at prediction time are processed
+exactly like the training data.
+"""
+
+import json
 import logging
+from pathlib import Path
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler("model.log"),
-        logging.StreamHandler()
-    ]
-)
+import joblib
+import numpy as np
+import pandas as pd
+from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (accuracy_score, balanced_accuracy_score,
+                             classification_report, confusion_matrix,
+                             f1_score, precision_score, recall_score,
+                             roc_auc_score)
+from sklearn.model_selection import GridSearchCV, StratifiedKFold, train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, StandardScaler
+
+logging.basicConfig(level=logging.INFO,
+                    format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
+
+TARGET = "Loan_Status"
+# Loan_ID is an identifier, not a property of the applicant, so it is never used as a feature.
+ID_COLUMN = "Loan_ID"
+
+CATEGORICAL_FEATURES = ["Gender", "Married", "Education", "Self_Employed", "Property_Area"]
+RAW_NUMERIC_FEATURES = ["Dependents", "ApplicantIncome", "CoapplicantIncome",
+                        "LoanAmount", "Loan_Amount_Term", "Credit_History"]
+ENGINEERED_FEATURES = ["TotalIncome_log", "LoanAmount_log", "EMI", "EMI_to_Income"]
+NUMERIC_FEATURES = RAW_NUMERIC_FEATURES + ENGINEERED_FEATURES
+INPUT_FEATURES = CATEGORICAL_FEATURES + RAW_NUMERIC_FEATURES
+
+MODEL_TYPES = ["random_forest", "gradient_boosting", "logistic_regression"]
+RANDOM_STATE = 42
+
+
+def _clean_inputs(df: pd.DataFrame) -> pd.DataFrame:
+    """Normalize raw input columns. Stateless: learns nothing from the data."""
+    df = df.copy()
+    for col in INPUT_FEATURES:
+        if col not in df.columns:
+            df[col] = np.nan
+
+    # "3+" -> 3. Numbers and numeric strings ("1" or 1) are both accepted.
+    df["Dependents"] = pd.to_numeric(
+        df["Dependents"].astype("string").str.replace("+", "", regex=False),
+        errors="coerce")
+    for col in RAW_NUMERIC_FEATURES:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    for col in CATEGORICAL_FEATURES:
+        df[col] = df[col].astype(object).where(df[col].notna(), np.nan)
+    return df[INPUT_FEATURES]
+
+
+def _add_engineered_features(X: np.ndarray) -> np.ndarray:
+    """Add domain features to the imputed numeric columns (same order as RAW_NUMERIC_FEATURES)."""
+    applicant, coapplicant = X[:, 1], X[:, 2]
+    loan_amount, term = X[:, 3], X[:, 4]
+    total_income = applicant + coapplicant
+    # LoanAmount is in thousands; EMI = approximate monthly installment
+    emi = loan_amount / np.where(term > 0, term, 360)
+    extra = np.column_stack([
+        np.log1p(total_income),
+        np.log1p(loan_amount),
+        emi,
+        emi * 1000 / np.where(total_income > 0, total_income, 1),
+    ])
+    return np.hstack([X, extra])
+
+
+def _engineered_feature_names(transformer, input_features):
+    return np.array(list(input_features) + ENGINEERED_FEATURES, dtype=object)
+
+
+def build_preprocessor() -> ColumnTransformer:
+    numeric = Pipeline([
+        ("impute", SimpleImputer(strategy="median")),
+        ("engineer", FunctionTransformer(_add_engineered_features,
+                                          feature_names_out=_engineered_feature_names)),
+        ("scale", StandardScaler()),
+    ])
+    categorical = Pipeline([
+        ("impute", SimpleImputer(strategy="constant", fill_value="Unknown")),
+        ("onehot", OneHotEncoder(handle_unknown="ignore")),
+    ])
+    return ColumnTransformer([
+        ("num", numeric, RAW_NUMERIC_FEATURES),
+        ("cat", categorical, CATEGORICAL_FEATURES),
+    ])
+
+
+def _model_and_grid(model_type: str):
+    if model_type == "random_forest":
+        return RandomForestClassifier(random_state=RANDOM_STATE), {
+            "clf__n_estimators": [200, 400],
+            "clf__max_depth": [None, 5, 10],
+            "clf__min_samples_leaf": [1, 3, 5],
+            "clf__class_weight": [None, "balanced"],
+        }
+    if model_type == "gradient_boosting":
+        return GradientBoostingClassifier(random_state=RANDOM_STATE), {
+            "clf__n_estimators": [100, 200],
+            "clf__learning_rate": [0.01, 0.05, 0.1],
+            "clf__max_depth": [2, 3],
+        }
+    if model_type == "logistic_regression":
+        return LogisticRegression(max_iter=2000, random_state=RANDOM_STATE), {
+            "clf__C": [0.01, 0.1, 1, 10],
+            "clf__class_weight": [None, "balanced"],
+        }
+    raise ValueError(f"Unsupported model type: {model_type}. Choose from {MODEL_TYPES}")
+
+
+def load_dataset(path="loan.csv"):
+    """Return (X, y) with y = 1 for approved ("Y") and 0 for rejected ("N")."""
+    df = pd.read_csv(path)
+    y = (df[TARGET] == "Y").astype(int)
+    X = _clean_inputs(df.drop(columns=[TARGET, ID_COLUMN], errors="ignore"))
+    return X, y
+
+
+def split_dataset(X, y):
+    """Stratified 80/20 split so both sets keep the approved/rejected ratio."""
+    return train_test_split(X, y, test_size=0.2, stratify=y, random_state=RANDOM_STATE)
+
+
+def evaluate(pipeline, X_test, y_test) -> dict:
+    y_pred = pipeline.predict(X_test)
+    y_prob = pipeline.predict_proba(X_test)[:, 1]
+    return {
+        "accuracy": accuracy_score(y_test, y_pred),
+        "balanced_accuracy": balanced_accuracy_score(y_test, y_pred),
+        "precision": precision_score(y_test, y_pred),
+        "recall": recall_score(y_test, y_pred),
+        "f1": f1_score(y_test, y_pred),
+        "roc_auc": roc_auc_score(y_test, y_prob),
+        "confusion_matrix": confusion_matrix(y_test, y_pred).tolist(),
+    }
 
 
 class LoanPredictor:
     def __init__(self):
-        self.model = None
-        self.scaler = None
-        self.label_encoders = {}
-        self.feature_names = None
-        self.property_area_columns = None
+        self.pipeline = None
+        self.model_type = None
 
-    def preprocess_data(self, df):
-        """Preprocess the data according to the pipeline"""
-        # Make a copy to avoid modifying the original
-        df_copy = df.copy()
+    @property
+    def model(self):
+        """The fitted classifier inside the pipeline."""
+        return None if self.pipeline is None else self.pipeline.named_steps["clf"]
 
-        # Fill missing values
-        df_copy["Gender"].fillna("Unknown", inplace=True)
-        df_copy["Married"].fillna("Unknown", inplace=True)
-        df_copy["Dependents"].fillna("Unknown", inplace=True)
-        df_copy["Self_Employed"].fillna("Unknown", inplace=True)
-        df_copy["LoanAmount"].fillna(
-            df_copy["LoanAmount"].median(), inplace=True)
-        df_copy["Loan_Amount_Term"].fillna(
-            df_copy["Loan_Amount_Term"].median(), inplace=True)
-        df_copy["Credit_History"].fillna(
-            df_copy["Credit_History"].mode()[0], inplace=True)
+    def fit(self, X_train, y_train, model_type="random_forest", scoring="f1"):
+        """Tune hyperparameters with 5-fold stratified CV on the training data only."""
+        clf, grid = _model_and_grid(model_type)
+        pipeline = Pipeline([("prep", build_preprocessor()), ("clf", clf)])
+        search = GridSearchCV(
+            pipeline, grid, scoring=scoring, n_jobs=-1,
+            cv=StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE))
+        search.fit(X_train, y_train)
 
-        # Handle Loan_ID if present
-        if "Loan_ID" in df_copy.columns:
-            try:
-                df_copy["Loan_ID"] = df_copy["Loan_ID"].str.extract(
-                    "(\d+)").astype(int)
-            except:
-                # If conversion fails, just drop the column
-                df_copy.drop("Loan_ID", axis=1, inplace=True)
-
-        # Encode categorical variables
-        categorical_cols = ["Gender", "Married", "Education", "Self_Employed"]
-        for col in categorical_cols:
-            if col in df_copy.columns:
-                le = self.label_encoders.get(col)
-                if le is None:
-                    le = LabelEncoder()
-                    le.fit(df_copy[col])
-                    self.label_encoders[col] = le
-                df_copy[col] = le.transform(df_copy[col])
-
-        # Convert Dependents with mapping
-        dependents_mapping = {"0": 0, "1": 1, "2": 2, "3+": 3, "Unknown": -1}
-        df_copy["Dependents"] = df_copy["Dependents"].map(dependents_mapping)
-
-        # One-Hot Encoding for Property_Area
-        if "Property_Area" in df_copy.columns:
-            property_area_dummies = pd.get_dummies(
-                df_copy["Property_Area"], prefix="Property_Area")
-            # If we're in training mode, save the columns
-            if self.property_area_columns is None:
-                self.property_area_columns = property_area_dummies.columns.tolist()
-            # Otherwise, ensure we have the same columns
-            else:
-                for col in self.property_area_columns:
-                    if col not in property_area_dummies.columns:
-                        property_area_dummies[col] = 0
-                # Reorder and select only known columns
-                property_area_dummies = property_area_dummies[self.property_area_columns]
-
-            # Drop the original column and join the dummies
-            df_copy.drop("Property_Area", axis=1, inplace=True)
-            df_copy = pd.concat([df_copy, property_area_dummies], axis=1)
-
-        # Save feature names if in training mode
-        if self.feature_names is None:
-            self.feature_names = df_copy.columns.tolist()
-
-        # Standard scaling
-        if "Loan_Status" in df_copy.columns:
-            # Training mode - fit scaler
-            y = df_copy["Loan_Status"]
-            X = df_copy.drop("Loan_Status", axis=1)
-
-            if self.scaler is None:
-                self.scaler = StandardScaler()
-                X_scaled = self.scaler.fit_transform(X)
-            else:
-                X_scaled = self.scaler.transform(X)
-
-            return X_scaled, y
-        else:
-            # Prediction mode - use existing scaler
-            if self.scaler is not None:
-                X_scaled = self.scaler.transform(df_copy)
-                return X_scaled
-            else:
-                raise ValueError("Scaler not fitted. Train the model first.")
+        self.pipeline = search.best_estimator_
+        self.model_type = model_type
+        logger.info(f"{model_type}: best CV {scoring} = {search.best_score_:.4f} "
+                    f"with {search.best_params_}")
+        return {"cv_score": search.best_score_, "best_params": search.best_params_}
 
     def train(self, df, model_type="random_forest"):
-        """Train the model on the given dataframe"""
-        logger.info(f"Starting model training with {model_type}")
-
-        # First ensure Loan_Status is encoded if it's not already
-        if "Loan_Status" in df.columns and df["Loan_Status"].dtype == 'object':
-            loan_status_encoder = LabelEncoder()
-            df["Loan_Status"] = loan_status_encoder.fit_transform(
-                df["Loan_Status"])
-            self.label_encoders["Loan_Status"] = loan_status_encoder
-
-        # Preprocess data
-        X, y = self.preprocess_data(df)
-
-        # Split data
-        X_train, X_test, y_train, y_test = train_test_split(
-            X, y, test_size=0.2, random_state=42)
-
-        # Select and train model
-        if model_type == "random_forest":
-            param_grid = {
-                'n_estimators': [100, 200],
-                'max_depth': [None, 10, 20],
-                'min_samples_split': [2, 5],
-                'min_samples_leaf': [1, 2]
-            }
-            base_model = RandomForestClassifier(random_state=42)
-
-        elif model_type == "gradient_boosting":
-            param_grid = {
-                'n_estimators': [100, 200],
-                'learning_rate': [0.01, 0.1],
-                'max_depth': [3, 5],
-                'min_samples_split': [2, 5]
-            }
-            base_model = GradientBoostingClassifier(random_state=42)
-
-        elif model_type == "logistic_regression":
-            param_grid = {
-                'C': [0.01, 0.1, 1, 10],
-                'penalty': ['l2'],
-                'solver': ['liblinear', 'saga']
-            }
-            base_model = LogisticRegression(random_state=42, max_iter=1000)
-
-        else:
-            raise ValueError(f"Unsupported model type: {model_type}")
-
-        # Use GridSearch for hyperparameter tuning
-        grid_search = GridSearchCV(
-            base_model, param_grid, cv=5, scoring='f1', n_jobs=-1)
-        grid_search.fit(X_train, y_train)
-
-        # Get best model
-        self.model = grid_search.best_estimator_
-        logger.info(f"Best parameters: {grid_search.best_params_}")
-
-        # Evaluate on test set
-        y_pred = self.model.predict(X_test)
-
-        # Print evaluation metrics
-        accuracy = accuracy_score(y_test, y_pred)
-        precision = precision_score(y_test, y_pred)
-        recall = recall_score(y_test, y_pred)
-        f1 = f1_score(y_test, y_pred)
-
-        logger.info(f"Model Evaluation:")
-        logger.info(f"Accuracy: {accuracy:.4f}")
-        logger.info(f"Precision: {precision:.4f}")
-        logger.info(f"Recall: {recall:.4f}")
-        logger.info(f"F1 Score: {f1:.4f}")
-        logger.info("\nClassification Report:")
-        logger.info(classification_report(y_test, y_pred))
-
-        # Return metrics for comparison
-        return {
-            "accuracy": accuracy,
-            "precision": precision,
-            "recall": recall,
-            "f1": f1,
-            "model": self.model,
-            "best_params": grid_search.best_params_
-        }
+        """Split a raw dataframe (like loan.csv), tune and fit the model, and return test metrics."""
+        y = (df[TARGET] == "Y").astype(int) if df[TARGET].dtype == object else df[TARGET]
+        X = _clean_inputs(df.drop(columns=[TARGET, ID_COLUMN], errors="ignore"))
+        X_train, X_test, y_train, y_test = split_dataset(X, y)
+        info = self.fit(X_train, y_train, model_type=model_type)
+        metrics = evaluate(self.pipeline, X_test, y_test)
+        logger.info("Test metrics: " + ", ".join(
+            f"{k}={v:.4f}" for k, v in metrics.items() if k != "confusion_matrix"))
+        logger.info("\n" + classification_report(
+            y_test, self.pipeline.predict(X_test), target_names=["Rejected", "Approved"]))
+        return {**metrics, **info, "model": self.model}
 
     def predict(self, input_data):
-        """Make a prediction for the given input data"""
-        if self.model is None:
-            raise ValueError("Model not trained yet")
+        """Predict one application (dict) or many (DataFrame / list of dicts).
 
-        # Convert to DataFrame if it's a dict
-        if isinstance(input_data, dict):
-            input_data = pd.DataFrame([input_data])
+        Missing fields are imputed. Unknown categories are ignored. Loan_ID is optional.
+        """
+        if self.pipeline is None:
+            raise ValueError("Model not trained yet. Call train() or load_model() first.")
 
-        # Preprocess the input
-        X_processed = self.preprocess_data(input_data)
+        single = isinstance(input_data, dict)
+        df = pd.DataFrame([input_data] if single else input_data)
+        X = _clean_inputs(df.drop(columns=[ID_COLUMN, TARGET], errors="ignore"))
 
-        # Make prediction
-        prediction = self.model.predict(X_processed)[0]
-        probability = self.model.predict_proba(X_processed)[0][1]
-
-        # Convert prediction back to original label if needed
-        if "Loan_Status" in self.label_encoders:
-            prediction = self.label_encoders["Loan_Status"].inverse_transform([prediction])[
-                0]
-
-        return {
-            "prediction": int(prediction),
-            "approval_probability": float(probability),
-            "approval_status": "Approved" if prediction == 1 else "Rejected"
-        }
+        probabilities = self.pipeline.predict_proba(X)[:, 1]
+        predictions = (probabilities >= 0.5).astype(int)
+        results = [{
+            "prediction": int(pred),
+            "approval_probability": float(prob),
+            "approval_status": "Approved" if pred == 1 else "Rejected",
+        } for pred, prob in zip(predictions, probabilities)]
+        return results[0] if single else results
 
     def save_model(self, model_path="loan_model.pkl"):
-        """Save the trained model and preprocessing components"""
-        if self.model is None:
+        if self.pipeline is None:
             raise ValueError("No trained model to save")
-
-        model_data = {
-            "model": self.model,
-            "scaler": self.scaler,
-            "label_encoders": self.label_encoders,
-            "feature_names": self.feature_names,
-            "property_area_columns": self.property_area_columns
-        }
-
-        joblib.dump(model_data, model_path)
+        joblib.dump({"pipeline": self.pipeline, "model_type": self.model_type}, model_path)
         logger.info(f"Model saved to {model_path}")
 
     def load_model(self, model_path="loan_model.pkl"):
-        """Load a trained model and preprocessing components"""
         try:
-            model_data = joblib.load(model_path)
-
-            self.model = model_data["model"]
-            self.scaler = model_data["scaler"]
-            self.label_encoders = model_data["label_encoders"]
-            self.feature_names = model_data["feature_names"]
-            self.property_area_columns = model_data["property_area_columns"]
-
+            data = joblib.load(model_path)
+            self.pipeline = data["pipeline"]
+            self.model_type = data.get("model_type")
             logger.info(f"Model loaded from {model_path}")
             return True
         except Exception as e:
-            logger.error(f"Error loading model: {str(e)}")
+            logger.error(f"Error loading model: {e}")
             return False
 
 
-def get_feature_importance(predictor):
-    """Extract feature importance if available"""
-    if predictor.model is None or not hasattr(predictor.model, 'feature_importances_'):
+def get_feature_importance(predictor) -> dict:
+    """Feature importances (tree models) or absolute coefficients (logistic regression)."""
+    if predictor.pipeline is None:
         return {}
+    clf = predictor.model
+    names = predictor.pipeline.named_steps["prep"].get_feature_names_out()
+    names = [n.split("__", 1)[1] for n in names]
+    if hasattr(clf, "feature_importances_"):
+        values = clf.feature_importances_
+    elif hasattr(clf, "coef_"):
+        values = np.abs(clf.coef_[0])
+    else:
+        return {}
+    order = np.argsort(values)[::-1]
+    return {names[i]: float(values[i]) for i in order}
 
-    # Get feature names and importances
-    importances = predictor.model.feature_importances_
-    feature_names = predictor.feature_names
 
-    # Remove Loan_Status if present
-    if "Loan_Status" in feature_names:
-        idx = feature_names.index("Loan_Status")
-        feature_names.pop(idx)
-        importances = np.delete(importances, idx)
+def train_best_model(data_path="loan.csv", model_path="loan_model.pkl",
+                     metrics_path="metrics.json"):
+    """Tune all model types, pick the best by cross-validated F1 and report it on the test set.
 
-    # Sort by importance
-    indices = np.argsort(importances)[::-1]
+    The test set is used only for the final report, never to choose the model.
+    """
+    X, y = load_dataset(data_path)
+    X_train, X_test, y_train, y_test = split_dataset(X, y)
 
-    # Return sorted feature importances
-    return {
-        feature_names[i]: float(importances[i])
-        for i in indices if i < len(feature_names)
+    results, candidates = {}, {}
+    for model_type in MODEL_TYPES:
+        predictor = LoanPredictor()
+        info = predictor.fit(X_train, y_train, model_type=model_type)
+        results[model_type] = {"cv_f1": info["cv_score"],
+                               **evaluate(predictor.pipeline, X_test, y_test),
+                               "best_params": info["best_params"]}
+        candidates[model_type] = predictor
+
+    best_type = max(results, key=lambda m: results[m]["cv_f1"])
+    best = candidates[best_type]
+    logger.info(f"Best model by CV F1: {best_type}")
+
+    baseline_acc = float(max(y_test.mean(), 1 - y_test.mean()))
+    summary = {
+        "best_model": best_type,
+        "majority_class_baseline_accuracy": baseline_acc,
+        "test_size": int(len(y_test)),
+        "results": results,
+        "top_features": dict(list(get_feature_importance(best).items())[:5]),
     }
+    print_summary(summary)
+    best.save_model(model_path)
+    if metrics_path:
+        Path(metrics_path).write_text(json.dumps(summary, indent=2, default=str))
+        logger.info(f"Metrics written to {metrics_path}")
+    return best
 
 
-def train_best_model():
-    """Train and select the best model"""
-    # Load training data
-    df = pd.read_csv("loan.csv")
-    predictor = LoanPredictor()
-
-    # Train models with different algorithms for comparison
-    models = {}
-    for model_type in ["random_forest", "gradient_boosting", "logistic_regression"]:
-        logger.info(f"Training {model_type} model...")
-        metrics = predictor.train(df, model_type=model_type)
-        models[model_type] = metrics
-
-    # Find best model based on F1 score
-    best_model_type = max(models.items(), key=lambda x: x[1]["f1"])[0]
-    logger.info(f"Best model: {best_model_type}")
-
-    # Retrain with best model type
-    predictor.train(df, model_type=best_model_type)
-    predictor.save_model()
-
-    return predictor
+def print_summary(summary):
+    print(f"\n{'Model':22s} {'CV F1':>6s} {'Acc':>6s} {'BalAcc':>6s} {'Prec':>6s} "
+          f"{'Recall':>6s} {'F1':>6s} {'AUC':>6s}")
+    for name, r in summary["results"].items():
+        mark = " *" if name == summary["best_model"] else ""
+        print(f"{name + mark:22s} {r['cv_f1']:6.3f} {r['accuracy']:6.3f} "
+              f"{r['balanced_accuracy']:6.3f} {r['precision']:6.3f} {r['recall']:6.3f} "
+              f"{r['f1']:6.3f} {r['roc_auc']:6.3f}")
+    print(f"\nMajority-class baseline accuracy: {summary['majority_class_baseline_accuracy']:.3f}")
+    print("Top features:", ", ".join(summary["top_features"]))
 
 
 if __name__ == "__main__":
-    # Example usage
-    train_best_model()
+    # Import this file as the "model" module so the saved pipeline references
+    # model._add_engineered_features (importable later), not __main__.
+    import model
+    model.train_best_model()

@@ -1,102 +1,76 @@
 # Loan Prediction
 
-## Project Overview
+[![tests](https://github.com/abdallahelarabyy/Loan_prediction/actions/workflows/tests.yml/badge.svg)](https://github.com/abdallahelarabyy/Loan_prediction/actions/workflows/tests.yml)
 
-The **Loan Prediction** project is a machine learning model designed to predict whether a loan application will be approved based on various factors like applicant income, loan amount, credit history, and more. The model is built using data preprocessing techniques, feature engineering, and classification algorithms. This project utilizes **Random Forest**, **Gradient Boosting**, and **Logistic Regression** classifiers, and the best model is selected based on performance metrics.
+A machine learning model that predicts whether a loan application will be approved from details such as income, loan amount and credit history. It compares **Random Forest**, **Gradient Boosting** and **Logistic Regression**, tunes each with cross-validation, and includes a **Streamlit web app** for interactive predictions.
 
-### Data
+## Results
 
-The dataset contains information about loan applicants, with columns such as:
+These are scores on a stratified held-out test set: 20% of the 614 applications, 123 rows. The test set is used only for this final report. Hyperparameters and the final model were chosen with 5-fold stratified cross-validation on the training set.
 
-* **Loan\_ID**: Unique identifier for the loan
-* **Gender**: Gender of the applicant
-* **Married**: Marital status of the applicant
-* **Dependents**: Number of dependents
-* **Education**: Education level of the applicant
-* **Self\_Employed**: Whether the applicant is self-employed
-* **ApplicantIncome**: Income of the applicant
-* **CoapplicantIncome**: Income of the coapplicant (if any)
-* **LoanAmount**: The amount of the loan requested
-* **Loan\_Amount\_Term**: Term of the loan (in months)
-* **Credit\_History**: Credit history of the applicant (1 means good, 0 means bad)
-* **Property\_Area**: Area where the property is located (Urban, Semiurban, Rural)
-* **Loan\_Status**: Outcome of the loan (Y for approved, N for rejected)
+| Model | CV F1 | Accuracy | Balanced Acc. | Precision | Recall | F1 | ROC-AUC |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **Random Forest** (selected) | **0.870** | 0.854 | 0.770 | 0.832 | 0.988 | 0.903 | 0.837 |
+| Gradient Boosting | 0.868 | 0.862 | 0.784 | 0.840 | 0.988 | 0.908 | 0.789 |
+| Logistic Regression | 0.869 | 0.862 | 0.784 | 0.840 | 0.988 | 0.908 | 0.864 |
 
-### Project Workflow
+- **Baseline:** always predicting "approved" scores 69.1% accuracy. The models reach 85–86%.
+- **Top features:** `Credit_History` is by far the strongest signal, followed by total income (log), installment-to-income ratio, applicant income and monthly installment.
+- **Main limitation:** the models catch almost every approval (recall 0.99) but correctly reject only 21–22 of the 38 rejected applications. Credit history alone explains most decisions in this dataset, so the remaining rejections are hard to separate.
 
-1. **Data Preprocessing**:
+`python model.py` regenerates these numbers and writes them to `metrics.json`.
 
-   * Handling missing values and encoding categorical variables.
-   * Feature engineering, including scaling and one-hot encoding.
-   * Splitting the data into training and testing sets.
+## How It Works
 
-2. **Model Training**:
+All the steps that learn from the data are in one scikit-learn `Pipeline`:
 
-   * Multiple classification models are trained, including **Random Forest**, **Gradient Boosting**, and **Logistic Regression**.
-   * Hyperparameter tuning is performed using **GridSearchCV** to optimize the model performance.
+1. **Cleaning:** `Loan_ID` is dropped because it is an identifier, not a feature. `Dependents` values such as `"3+"` become numbers.
+2. **Imputation:** missing numbers are filled with the median and missing categories with `"Unknown"`.
+3. **Feature engineering:**
+   - `TotalIncome_log` = log(applicant + co-applicant income)
+   - `LoanAmount_log`
+   - `EMI` = loan amount / term, the approximate monthly installment
+   - `EMI_to_Income` = installment as a share of income
+4. **Encoding and scaling:** categories are one-hot encoded (unseen values are ignored) and numbers are standardized.
+5. **Model:** a grid search over each algorithm's hyperparameters, including `class_weight="balanced"` where supported.
 
-3. **Model Evaluation**:
+The pipeline is fit on the training split only, so nothing from the test set leaks into training. The saved model applies exactly the same steps to new applications.
 
-   * The model is evaluated using **accuracy**, **precision**, **recall**, and **F1 score** metrics.
+## Data
 
-4. **Prediction**:
+`loan.csv` holds 614 historical applications, 422 approved and 192 rejected.
 
-   * Once trained, the model can predict the approval status of new loan applications, providing the likelihood of approval.
+| Column | Description |
+| --- | --- |
+| Loan_ID | Unique identifier (not used as a feature) |
+| Gender, Married, Education, Self_Employed | Applicant details |
+| Dependents | Number of dependents (0, 1, 2, 3+) |
+| ApplicantIncome, CoapplicantIncome | Monthly income |
+| LoanAmount | Loan amount, in thousands |
+| Loan_Amount_Term | Term in months |
+| Credit_History | 1 = meets credit guidelines, 0 = does not |
+| Property_Area | Urban, Semiurban or Rural |
+| Loan_Status | Target: Y = approved, N = rejected |
 
-5. **Model Persistence**:
+## Getting Started
 
-   * The best-performing model is saved as a `.pkl` file for future use and deployment.
+```bash
+pip install -r requirements.txt
 
-### Results
-
-Held-out test set: 20% of the 614 applications (`random_state=42`). Hyperparameters were tuned with 5-fold `GridSearchCV`, optimizing F1.
-
-| Model | Accuracy | Precision | Recall | F1 |
-| --- | --- | --- | --- | --- |
-| Random Forest | 0.781 | 0.757 | 0.975 | 0.853 |
-| **Gradient Boosting** (selected) | **0.789** | **0.760** | **0.988** | **0.859** |
-| Logistic Regression | 0.789 | 0.760 | 0.988 | 0.859 |
-
-For reference, always predicting "approved" scores about 65% accuracy on the same test set. **Credit_History** is the most informative feature. The very high recall shows that the models lean toward approving applications. Rejected applications are the minority class, and handling that imbalance (class weights or threshold tuning) is the clearest next improvement.
-
-### Project Structure
-
-```
-├── loan.csv                    # Raw dataset (614 applications)
-├── data_preprocessing.ipynb    # Exploratory preprocessing notebook
-├── model.py                    # LoanPredictor class: preprocessing, training, evaluation, prediction
-└── requirements.txt
+python model.py          # tune all models, print the comparison, save loan_model.pkl + metrics.json
+streamlit run app.py     # interactive web app (trains the model on first run if needed)
+pytest                   # run the tests
 ```
 
-### How to Run the Project
-
-1. Install the dependencies:
-
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-2. Train all three models, select the best one by F1 and save it to `loan_model.pkl`:
-
-   ```bash
-   python model.py
-   ```
-
-3. Use the trained model to make predictions by calling the `predict()` method from the `LoanPredictor` class (see below).
-
-### Example Usage
+### Using the model in Python
 
 ```python
 from model import LoanPredictor
 
-# Create an instance of the predictor
 predictor = LoanPredictor()
-
-# Load the trained model
 predictor.load_model("loan_model.pkl")
 
-# Example input for prediction
-input_data = {
+result = predictor.predict({
     "Gender": "Male",
     "Married": "Yes",
     "Dependents": 1,
@@ -107,11 +81,22 @@ input_data = {
     "LoanAmount": 120,
     "Loan_Amount_Term": 360,
     "Credit_History": 1.0,
-    "Property_Area": "Urban"
-}
-
-# Make a prediction
-result = predictor.predict(input_data)
+    "Property_Area": "Urban",
+})
 print(result)
+# {'prediction': 1, 'approval_probability': 0.76, 'approval_status': 'Approved'}
 ```
 
+`predict()` also accepts a DataFrame or a list of dicts for batch predictions. Missing fields are imputed automatically.
+
+## Project Structure
+
+```
+├── loan.csv                    # Dataset (614 applications)
+├── data_preprocessing.ipynb    # Exploratory data analysis notebook
+├── model.py                    # Pipeline, training, model selection, prediction
+├── app.py                      # Streamlit web app
+├── metrics.json                # Latest evaluation results
+├── tests/test_model.py         # Pytest suite (runs on GitHub Actions)
+└── requirements.txt
+```
